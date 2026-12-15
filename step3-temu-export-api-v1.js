@@ -6,11 +6,13 @@ const AUTH_FILE = path.join(RUNTIME_DIR, 'auth-state-v1.json');
 const REQUEST_RETRY_COUNT = 1;
 const REQUEST_RETRY_DELAY_MS = 1200;
 // 成品汇出（singleExport）单独的重试策略：
-// 后端处理大批量产品经常超过 nginx 的 5 分钟网关超时，返回 504，但后端其实还在跑。
-// 所以 504 不能当硬失败——先等一会儿，再查一次产品是否真的已导出，没成功才重试。
-const EXPORT_RETRY_DELAYS_MS = [30000, 60000, 120000];
-const EXPORT_CONFIRM_TIMEOUT_MS = 300000;
+// 仅针对 504/502/503/408 与网络断连/超时触发「后端状态确认 + 重试」；
+// 401/业务报错（code !== 1）立即失败，不轮询、不重试。
+const EXPORT_RETRY_DELAYS_MS = [15000, 30000];
 const EXPORT_CONFIRM_INTERVAL_MS = 15000;
+const EXPORT_CONFIRM_IDLE_TIMEOUT_MS = 120000;
+const EXPORT_CONFIRM_MAX_TIMEOUT_MS = 600000;
+const STOP_POLL_SLICE_MS = 1000;
 
 function parseArgs(argv) {
   const args = {
@@ -73,6 +75,33 @@ function sleep(ms) {
   return new Promise((resolve) => setTimeout(resolve, ms));
 }
 
+function isStopRequested() {
+  return Boolean(globalThis.__LANDWU_STOP_REQUESTED__);
+}
+
+function createStoppedError(stage = '') {
+  const err = new Error(stage ? `任务已停止（${stage}）` : '任务已停止');
+  err.isStopped = true;
+  return err;
+}
+
+function throwIfStopped(stage = '') {
+  if (isStopRequested()) {
+    throw createStoppedError(stage);
+  }
+}
+
+async function sleepInterruptible(ms, stage = '', sleepFn = sleep) {
+  let remaining = Math.max(0, Number(ms) || 0);
+  while (remaining > 0) {
+    throwIfStopped(stage);
+    const slice = Math.min(STOP_POLL_SLICE_MS, remaining);
+    await sleepFn(slice);
+    remaining -= slice;
+  }
+  throwIfStopped(stage);
+}
+
 function safeUrl(url) {
   return String(url || '').replace(/([?&]api_token=)[^&]+/gi, '$1***');
 }
@@ -105,10 +134,16 @@ async function parseJsonResponse(response, url) {
   try {
     json = text ? JSON.parse(text) : {};
   } catch {
-    throw new Error(`${safeUrl(url)} 返回非 JSON，HTTP ${response.status}: ${compactPreview(text)}`);
+    const err = new Error(`${safeUrl(url)} 返回非 JSON，HTTP ${response.status}: ${compactPreview(text)}`);
+    err.status = response.status;
+    err.isNonJson = true;
+    throw err;
   }
   if (!response.ok || json.code !== 1) {
-    throw new Error(`${safeUrl(url)} 请求失败，HTTP ${response.status}: ${compactPreview(JSON.stringify(json))}`);
+    const err = new Error(`${safeUrl(url)} 请求失败，HTTP ${response.status}: ${compactPreview(JSON.stringify(json))}`);
+    err.status = response.status;
+    err.apiCode = json.code;
+    throw err;
   }
   return json;
 }
@@ -117,6 +152,7 @@ async function requestJson(url, body, auth, options = {}) {
   const retryCount = Number.isFinite(options.retryCount) ? Number(options.retryCount) : REQUEST_RETRY_COUNT;
   let lastError = null;
   for (let attempt = 1; attempt <= retryCount + 1; attempt += 1) {
+    throwIfStopped('等待发起接口请求');
     try {
       const response = await fetch(url, {
         method: options.method || 'POST',
@@ -129,13 +165,14 @@ async function requestJson(url, body, auth, options = {}) {
       });
       return await parseJsonResponse(response, url);
     } catch (error) {
+      if (error && error.isStopped) throw error;
       lastError = error;
       if (attempt > retryCount) break;
       log(`第三步接口失败，${REQUEST_RETRY_DELAY_MS}ms 后自动重试 1 次`, {
         url: safeUrl(url),
         error: error.message || String(error),
       });
-      await sleep(REQUEST_RETRY_DELAY_MS);
+      await sleepInterruptible(REQUEST_RETRY_DELAY_MS, '等待接口重试');
     }
   }
   throw lastError;
@@ -295,93 +332,243 @@ async function exportTemu(payload, auth) {
   });
 }
 
-function parseTimeMs(value) {
-  const text = String(value || '').trim();
-  if (!text) return 0;
-  const ms = new Date(text.replace(/-/g, '/')).getTime();
-  return Number.isFinite(ms) ? ms : 0;
+function normalizeShopName(value) {
+  return String(value || '').replace(/\s+/g, '');
 }
 
-// 查这批产品在后端是否真的已经导出到目标店铺（is_export=1 + 店铺列表含目标店铺 + 导出时间在本次提交之后）
-// 注意：product_export_shop_name 是多店铺逗号拼接的，只能做包含匹配，不能相等比较。
-async function confirmExportDone({ ids, tag, shopName, auth, sinceMs }) {
+// product_export_shop_name 为多店铺英文逗号拼接，按逗号拆开精确匹配，防止子串误判（如 TEMU01 误命中 2TEMU01）。
+function hasExportedShop(rawShopNames, targetShopName) {
+  const target = normalizeShopName(targetShopName);
+  if (!target) return true;
+  const raw = String(rawShopNames || '');
+  if (!raw.trim()) return false;
+  if (target.includes(',')) {
+    return normalizeShopName(raw).includes(target);
+  }
+  const parts = raw
+    .split(',')
+    .map((part) => normalizeShopName(part))
+    .filter(Boolean);
+  return parts.includes(target);
+}
+
+// 提交前记下每个产品的旧状态，用于 504 后对比变化，避免依赖本机与服务器时钟同步。
+function createExportBaseline(products, shopName) {
+  const baseline = new Map();
+  for (const item of products) {
+    baseline.set(String(item.id), {
+      hadShop: Number(item.is_export) === 1 && hasExportedShop(item.product_export_shop_name, shopName),
+      prevExportTime: String(item.export_time || '').trim(),
+    });
+  }
+  return baseline;
+}
+
+function isProductExportedNow(item, baselineEntry, shopName) {
+  if (!item || Number(item.is_export) !== 1) return false;
+  if (!hasExportedShop(item.product_export_shop_name, shopName)) return false;
+  // 首次导出到目标店铺：只要已导出且店铺列表中出现目标店铺，即可确认成功，无需比时间。
+  if (!baselineEntry || !baselineEntry.hadShop) return true;
+  // 重复导出同一店铺：比对服务端 export_time 字符串是否发生变化，不与本机时钟比较。
+  const currentExportTime = String(item.export_time || '').trim();
+  return Boolean(currentExportTime) && currentExportTime !== baselineEntry.prevExportTime;
+}
+
+function isRetryableExportError(error) {
+  if (!error || error.isStopped) return false;
+  const status = Number(error.status);
+  // 明确返回 HTTP 状态码时，仅对网关超时/不可用重试；401/403/400/500 或 HTTP 200 业务 code!==1 直接失败。
+  if (Number.isFinite(status) && status > 0) {
+    return status === 408 || status === 502 || status === 503 || status === 504;
+  }
+  const name = String(error.name || '');
+  const code = String(error.code || error.cause?.code || '');
+  const message = String(error.message || '');
+  if (/^(SyntaxError|ReferenceError|RangeError)$/.test(name)) return false;
+  if (name === 'AbortError' || name === 'TimeoutError') return true;
+  if (/^(UND_ERR_|ECONN|ETIMEDOUT|EPIPE|EAI_AGAIN|ENOTFOUND|ERR_SOCKET)/.test(code)) return true;
+  if (/fetch failed|network|timeout|timed out|socket|hang up|gateway|504|502|503/i.test(message)) return true;
+  return false;
+}
+
+function isFatalAuthError(error) {
+  const status = Number(error && error.status);
+  return status === 401 || status === 403;
+}
+
+function buildPayloadForProducts(basePayload, pendingProducts) {
+  const firstProduct = pendingProducts[0];
+  return {
+    ...basePayload,
+    product_id: pendingProducts.map((item) => item.id).join(','),
+    design_product_id: firstProduct ? firstProduct.design_product_id : basePayload.design_product_id,
+    is_group_template: firstProduct ? Number(firstProduct.is_group_template ?? -1) : basePayload.is_group_template,
+  };
+}
+
+async function confirmExportProgress({ pendingProducts, baseline, tag, shopName, auth, confirmedIds, fetchProducts }) {
   try {
-    const items = await getProductListByTag(tag, auth);
+    const items = await fetchProducts(tag, auth);
     const map = new Map(items.map((item) => [String(item.id), item]));
-    const norm = (value) => String(value || '').replace(/\s+/g, '');
-    const target = norm(shopName);
-    const since = Number.isFinite(sinceMs) ? sinceMs : 0;
-    let done = 0;
-    for (const id of ids) {
-      const item = map.get(String(id));
-      if (!item) continue;
-      if (Number(item.is_export) !== 1) continue;
-      const sameShop = target ? norm(item.product_export_shop_name).includes(target) : true;
-      if (!sameShop) continue;
-      const exportAt = parseTimeMs(item.export_time);
-      const fresh = !since || (exportAt && exportAt >= since - 5000);
-      if (!fresh) continue;
-      done += 1;
+    const remaining = [];
+    let newlyConfirmed = 0;
+
+    for (const product of pendingProducts) {
+      const id = String(product.id);
+      if (confirmedIds.has(id)) continue;
+      const latest = map.get(id);
+      if (isProductExportedNow(latest, baseline.get(id), shopName)) {
+        confirmedIds.add(id);
+        newlyConfirmed += 1;
+      } else {
+        remaining.push(product);
+      }
     }
-    return { done, total: ids.length, allDone: done === ids.length && ids.length > 0 };
+
+    return { remaining, newlyConfirmed, queryFailed: false };
   } catch (error) {
-    log('确认导出状态时查询失败，按未完成处理', { error: error.message || String(error) });
-    return { done: 0, total: ids.length, allDone: false };
+    if (error && (error.isStopped || isFatalAuthError(error))) {
+      throw error;
+    }
+    log('确认导出状态时查询失败，本轮按无新增处理', { error: error.message || String(error) });
+    return { remaining: pendingProducts, newlyConfirmed: 0, queryFailed: true };
   }
 }
 
-// 504/超时后轮询等待后端把活干完；等不到再重试请求
-async function waitExportConfirmed({ ids, tag, shopName, auth, timeoutMs, sinceMs }) {
-  const deadline = Date.now() + timeoutMs;
-  let last = { done: 0, total: ids.length, allDone: false };
-  while (Date.now() < deadline) {
-    last = await confirmExportDone({ ids, tag, shopName, auth, sinceMs });
-    if (last.allDone) return last;
-    log(`后端仍在处理，已确认 ${last.done}/${last.total}，${Math.round(EXPORT_CONFIRM_INTERVAL_MS / 1000)}s 后再查`);
-    await sleep(EXPORT_CONFIRM_INTERVAL_MS);
+// 504/超时后自适应轮询：
+// 1. 立刻查一次（刚写完库即可秒返）；
+// 2. 只要后端完成数在持续上涨，就自动延长等待（最多 maxTimeoutMs），不打断正在逐个处理的后端；
+// 3. 连续 idleTimeoutMs 没有任何进展，说明后端未在跑或已中断，及时结束轮询去重试剩余产品。
+async function waitExportConfirmed({
+  pendingProducts,
+  totalCount,
+  baseline,
+  tag,
+  shopName,
+  auth,
+  confirmedIds,
+  options = {},
+}) {
+  const intervalMs = Number.isFinite(options.confirmIntervalMs) ? options.confirmIntervalMs : EXPORT_CONFIRM_INTERVAL_MS;
+  const idleTimeoutMs = Number.isFinite(options.confirmIdleTimeoutMs) ? options.confirmIdleTimeoutMs : EXPORT_CONFIRM_IDLE_TIMEOUT_MS;
+  const maxTimeoutMs = Number.isFinite(options.confirmMaxTimeoutMs) ? options.confirmMaxTimeoutMs : EXPORT_CONFIRM_MAX_TIMEOUT_MS;
+  const fetchProducts = options.fetchProducts || getProductListByTag;
+  const sleepFn = options.sleepFn || sleep;
+  const nowFn = options.nowFn || Date.now;
+
+  const startedAt = nowFn();
+  let lastProgressAt = startedAt;
+  let remaining = pendingProducts;
+
+  while (true) {
+    throwIfStopped('等待确认成品汇出状态');
+    const check = await confirmExportProgress({
+      pendingProducts: remaining,
+      baseline,
+      tag,
+      shopName,
+      auth,
+      confirmedIds,
+      fetchProducts,
+    });
+    remaining = check.remaining;
+
+    if (remaining.length === 0) {
+      return { remaining, allDone: true };
+    }
+
+    const now = nowFn();
+    if (check.newlyConfirmed > 0) {
+      lastProgressAt = now;
+      log(`后端正在逐个汇出，新增确认 ${check.newlyConfirmed} 个（累计 ${confirmedIds.size}/${totalCount}，剩余 ${remaining.length} 个）`);
+    }
+
+    const idleRemaining = idleTimeoutMs - (now - lastProgressAt);
+    const maxRemaining = maxTimeoutMs - (now - startedAt);
+    if (idleRemaining <= 0 || maxRemaining <= 0) {
+      return { remaining, allDone: false };
+    }
+
+    const waitMs = Math.min(intervalMs, idleRemaining, maxRemaining);
+    log(`后端处理中，已确认 ${confirmedIds.size}/${totalCount}，${Math.max(1, Math.round(waitMs / 1000))}s 后再查`);
+    await sleepInterruptible(waitMs, '等待确认成品汇出状态', sleepFn);
   }
-  return last;
 }
 
-async function exportTemuWithConfirm({ payload, auth, products, tag, shopName }) {
-  const ids = products.map((item) => String(item.id));
-  const startedAt = Date.now();
+async function exportTemuWithConfirm({ payload, auth, products, tag, shopName, options = {} }) {
+  const retryDelaysMs = Array.isArray(options.retryDelaysMs) ? options.retryDelaysMs : EXPORT_RETRY_DELAYS_MS;
+  const exportFn = options.exportFn || exportTemu;
+  const sleepFn = options.sleepFn || sleep;
+
+  const totalCount = products.length;
+  const baseline = createExportBaseline(products, shopName);
+  const confirmedIds = new Set();
+  let pendingProducts = [...products];
   let lastError = null;
 
-  for (let attempt = 0; attempt <= EXPORT_RETRY_DELAYS_MS.length; attempt += 1) {
+  for (let attempt = 0; attempt <= retryDelaysMs.length; attempt += 1) {
+    throwIfStopped('准备发起成品汇出');
+
     if (attempt > 0) {
-      const delay = EXPORT_RETRY_DELAYS_MS[attempt - 1];
-      log(`成品汇出第 ${attempt} 次重试，${Math.round(delay / 1000)}s 后重新提交`);
-      await sleep(delay);
+      const delay = retryDelaysMs[attempt - 1];
+      log(`成品汇出第 ${attempt}/${retryDelaysMs.length} 次重试（待汇出 ${pendingProducts.length}/${totalCount} 个），${Math.round(delay / 1000)}s 后重新提交`);
+      await sleepInterruptible(delay, '等待成品汇出重试', sleepFn);
     }
 
+    const attemptPayload = buildPayloadForProducts(payload, pendingProducts);
+
     try {
-      const result = await exportTemu(payload, auth);
-      return { result, confirmedByPoll: false };
+      const result = await exportFn(attemptPayload, auth);
+      for (const product of pendingProducts) {
+        confirmedIds.add(String(product.id));
+      }
+      pendingProducts = [];
+      return { result, confirmedIds, pendingProducts, confirmedByPoll: false };
     } catch (error) {
+      if (error && (error.isStopped || isStopRequested())) {
+        throw error.isStopped ? error : createStoppedError('成品汇出过程中停止');
+      }
+
       lastError = error;
-      log(`成品汇出失败（第 ${attempt + 1} 次请求）`, {
+      log(`成品汇出失败（第 ${attempt + 1} 次请求，本次提交 ${pendingProducts.length} 个）`, {
         url: 'https://usersource.landwu.com/api/teMu/singleExport',
         error: error.message || String(error),
       });
 
-      // 关键：504 往往是网关超时，后端还在跑。先确认是否其实已经成功，避免重复导出。
-      const confirmed = await waitExportConfirmed({
-        ids,
+      if (!isRetryableExportError(error)) {
+        log('非网关超时/网络异常，直接终止，不轮询不重试');
+        error.confirmedIds = confirmedIds;
+        error.pendingProducts = pendingProducts;
+        throw error;
+      }
+
+      const waitResult = await waitExportConfirmed({
+        pendingProducts,
+        totalCount,
+        baseline,
         tag,
         shopName,
         auth,
-        timeoutMs: EXPORT_CONFIRM_TIMEOUT_MS,
-        sinceMs: startedAt,
+        confirmedIds,
+        options,
       });
-      if (confirmed.allDone) {
-        log(`后端已确认全部导出成功（${confirmed.done}/${confirmed.total}），不再重试`);
-        return { result: null, confirmedByPoll: true };
+      pendingProducts = waitResult.remaining;
+
+      if (waitResult.allDone) {
+        log(`后端已确认全部导出成功（${confirmedIds.size}/${totalCount}），无需重试`);
+        return { result: null, confirmedIds, pendingProducts: [], confirmedByPoll: true };
       }
-      log(`确认未完成（${confirmed.done}/${confirmed.total}），准备重试`);
+
+      if (attempt < retryDelaysMs.length) {
+        log(`确认未完成（已完成 ${confirmedIds.size}/${totalCount}，剩余 ${pendingProducts.length} 个），仅重试剩余产品`);
+      } else {
+        log(`确认未完成（已完成 ${confirmedIds.size}/${totalCount}，剩余 ${pendingProducts.length} 个），已达到最大重试次数`);
+      }
     }
   }
 
+  lastError.confirmedIds = confirmedIds;
+  lastError.pendingProducts = pendingProducts;
   throw lastError;
 }
 
@@ -531,12 +718,51 @@ async function main() {
       failures,
     })}`);
   } catch (error) {
+    if (error && (error.isStopped || isStopRequested())) {
+      throw error;
+    }
+    if (
+      error
+      && error.confirmedIds instanceof Set
+      && error.confirmedIds.size > 0
+      && products.length > 0
+      && !successes.length
+      && !failures.length
+    ) {
+      const message = error.message || String(error || '第三步失败');
+      for (const product of products) {
+        if (error.confirmedIds.has(String(product.id))) {
+          successes.push({
+            productId: product.id,
+            title: product.title || '',
+            designProductId: product.design_product_id || '',
+          });
+        } else {
+          failures.push({
+            productId: product.id,
+            title: product.title || '',
+            designProductId: product.design_product_id || '',
+            error: message,
+          });
+        }
+      }
+    }
     writeFailureReport(args, templateItem, skc, successes, failures, products, error);
     throw error;
   }
 }
 
-module.exports = { main };
+module.exports = {
+  main,
+  _internals: {
+    hasExportedShop,
+    createExportBaseline,
+    isProductExportedNow,
+    isRetryableExportError,
+    buildPayloadForProducts,
+    exportTemuWithConfirm,
+  },
+};
 
 if (require.main === module) {
   main().catch((error) => {
