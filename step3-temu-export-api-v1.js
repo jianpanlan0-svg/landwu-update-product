@@ -5,6 +5,12 @@ const RUNTIME_DIR = process.env.LANDWU_RUNTIME_DIR || (process.pkg ? path.dirnam
 const AUTH_FILE = path.join(RUNTIME_DIR, 'auth-state-v1.json');
 const REQUEST_RETRY_COUNT = 1;
 const REQUEST_RETRY_DELAY_MS = 1200;
+// 成品汇出（singleExport）单独的重试策略：
+// 后端处理大批量产品经常超过 nginx 的 5 分钟网关超时，返回 504，但后端其实还在跑。
+// 所以 504 不能当硬失败——先等一会儿，再查一次产品是否真的已导出，没成功才重试。
+const EXPORT_RETRY_DELAYS_MS = [30000, 60000, 120000];
+const EXPORT_CONFIRM_TIMEOUT_MS = 300000;
+const EXPORT_CONFIRM_INTERVAL_MS = 15000;
 
 function parseArgs(argv) {
   const args = {
@@ -285,7 +291,98 @@ async function exportTemu(payload, auth) {
   return requestJson('https://usersource.landwu.com/api/teMu/singleExport', payload, auth, {
     referer: 'https://user.landwu.com/#/Producet/temu',
     includeCookie: true,
+    retryCount: 0,
   });
+}
+
+function parseTimeMs(value) {
+  const text = String(value || '').trim();
+  if (!text) return 0;
+  const ms = new Date(text.replace(/-/g, '/')).getTime();
+  return Number.isFinite(ms) ? ms : 0;
+}
+
+// 查这批产品在后端是否真的已经导出到目标店铺（is_export=1 + 店铺列表含目标店铺 + 导出时间在本次提交之后）
+// 注意：product_export_shop_name 是多店铺逗号拼接的，只能做包含匹配，不能相等比较。
+async function confirmExportDone({ ids, tag, shopName, auth, sinceMs }) {
+  try {
+    const items = await getProductListByTag(tag, auth);
+    const map = new Map(items.map((item) => [String(item.id), item]));
+    const norm = (value) => String(value || '').replace(/\s+/g, '');
+    const target = norm(shopName);
+    const since = Number.isFinite(sinceMs) ? sinceMs : 0;
+    let done = 0;
+    for (const id of ids) {
+      const item = map.get(String(id));
+      if (!item) continue;
+      if (Number(item.is_export) !== 1) continue;
+      const sameShop = target ? norm(item.product_export_shop_name).includes(target) : true;
+      if (!sameShop) continue;
+      const exportAt = parseTimeMs(item.export_time);
+      const fresh = !since || (exportAt && exportAt >= since - 5000);
+      if (!fresh) continue;
+      done += 1;
+    }
+    return { done, total: ids.length, allDone: done === ids.length && ids.length > 0 };
+  } catch (error) {
+    log('确认导出状态时查询失败，按未完成处理', { error: error.message || String(error) });
+    return { done: 0, total: ids.length, allDone: false };
+  }
+}
+
+// 504/超时后轮询等待后端把活干完；等不到再重试请求
+async function waitExportConfirmed({ ids, tag, shopName, auth, timeoutMs, sinceMs }) {
+  const deadline = Date.now() + timeoutMs;
+  let last = { done: 0, total: ids.length, allDone: false };
+  while (Date.now() < deadline) {
+    last = await confirmExportDone({ ids, tag, shopName, auth, sinceMs });
+    if (last.allDone) return last;
+    log(`后端仍在处理，已确认 ${last.done}/${last.total}，${Math.round(EXPORT_CONFIRM_INTERVAL_MS / 1000)}s 后再查`);
+    await sleep(EXPORT_CONFIRM_INTERVAL_MS);
+  }
+  return last;
+}
+
+async function exportTemuWithConfirm({ payload, auth, products, tag, shopName }) {
+  const ids = products.map((item) => String(item.id));
+  const startedAt = Date.now();
+  let lastError = null;
+
+  for (let attempt = 0; attempt <= EXPORT_RETRY_DELAYS_MS.length; attempt += 1) {
+    if (attempt > 0) {
+      const delay = EXPORT_RETRY_DELAYS_MS[attempt - 1];
+      log(`成品汇出第 ${attempt} 次重试，${Math.round(delay / 1000)}s 后重新提交`);
+      await sleep(delay);
+    }
+
+    try {
+      const result = await exportTemu(payload, auth);
+      return { result, confirmedByPoll: false };
+    } catch (error) {
+      lastError = error;
+      log(`成品汇出失败（第 ${attempt + 1} 次请求）`, {
+        url: 'https://usersource.landwu.com/api/teMu/singleExport',
+        error: error.message || String(error),
+      });
+
+      // 关键：504 往往是网关超时，后端还在跑。先确认是否其实已经成功，避免重复导出。
+      const confirmed = await waitExportConfirmed({
+        ids,
+        tag,
+        shopName,
+        auth,
+        timeoutMs: EXPORT_CONFIRM_TIMEOUT_MS,
+        sinceMs: startedAt,
+      });
+      if (confirmed.allDone) {
+        log(`后端已确认全部导出成功（${confirmed.done}/${confirmed.total}），不再重试`);
+        return { result: null, confirmedByPoll: true };
+      }
+      log(`确认未完成（${confirmed.done}/${confirmed.total}），准备重试`);
+    }
+  }
+
+  throw lastError;
 }
 
 function writeProgressReport(args, templateItem, skc, successes, failures) {
@@ -396,7 +493,16 @@ async function main() {
     await saveTemplateRecord(payload, auth);
     log('模板记录已保存');
 
-    const exportResult = await exportTemu(payload, auth);
+    const exportOutcome = await exportTemuWithConfirm({
+      payload,
+      auth,
+      products,
+      tag: args.tag,
+      shopName: shop.name,
+    });
+    if (exportOutcome.confirmedByPoll) {
+      log('本次汇出结果由后端状态确认，未拿到接口直接返回');
+    }
     for (const product of products) {
       successes.push({
         productId: product.id,

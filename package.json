@@ -1,6 +1,6 @@
 {
   "name": "uploader-v1",
-  "version": "2.1.12",
+  "version": "2.1.13",
   "private": true,
   "description": "领物TEMU上传器",
   "main": "electron-main.js",
